@@ -266,6 +266,28 @@ class Report:
             )
             return True
 
+    def finish_release_superseded(self) -> bool:
+        """A delayed release woke up after the report was already closed.
+
+        The close path has rolled back the reader, discarded the snapshot and
+        run its own checkpoint.  The stale release must not touch the WAL or
+        the close result; it only clears its own in-flight marker and records
+        that it was superseded.  Returns ``True`` when the report was indeed
+        closed while this release was in flight.  At most one superseded event
+        is recorded per release request (the registry returns immediately on
+        the first positive check).
+        """
+
+        with self._lock:
+            if self.status != "closed":
+                return False
+            self.release_in_flight = False
+            self.add_event(
+                "release-superseded",
+                "解除请求到点时报表已被关闭：放弃本次截断结果，保留关闭后补录产生的 WAL 与关闭记录",
+            )
+            return True
+
     def finish_release_failure(self, reason: str) -> None:
         with self._lock:
             self.release_in_flight = False
@@ -281,6 +303,10 @@ class Report:
                 return False
             self._close_reader()
             self.status = "closed"
+            # A close does not wait for any in-flight release delay: clear its
+            # marker so the closed state is immediately consistent, and the
+            # stale release only records a "superseded" event when it wakes.
+            self.release_in_flight = False
             # A closed report can no longer page, so its rows are dropped to
             # keep memory bounded; the audit trail and last checkpoint stay.
             self.rows = []
@@ -464,6 +490,30 @@ class ReportRegistry:
 
     # --------------------------------------------------------------- release
 
+    def _superseded_result(self, token: str, report: "Report",
+                           checkpoint: dict[str, Any] | None) -> dict[str, Any]:
+        result = {
+            "ok": False,
+            "released": False,
+            "kind": "release",
+            "token": token,
+            "reason": "报表在解除过程中已被关闭，迟到结果未覆盖关闭记录",
+            "superseded_by_close": True,
+            # When the release already truncated before noticing the close, the
+            # raw SQLite result is carried for visibility, but the close record
+            # in ``last_release`` is left untouched.
+            "checkpoint": checkpoint,
+            "report": report.summary(),
+        }
+        with self._lock:
+            # The closed report may have been pruned by the sweeper while the
+            # release was sleeping; a stale request must not resurrect it.
+            # Its close record (``last_release``) and audit events are left
+            # untouched either way.
+            if token in self._reports:
+                self._reports[token] = report
+        return result
+
     def release(self, token: str, *, simulate_failure: bool = False,
                 delay_ms: int = 0) -> dict[str, Any]:
         report = self.get(token)
@@ -472,9 +522,15 @@ class ReportRegistry:
                              delay_seconds=delay_seconds)
         if delay_seconds:
             time.sleep(delay_seconds)
+        # Another tab can close the report while this request is sleeping.  The
+        # close path has already released the reader, run its own checkpoint and
+        # recorded the close.  The stale release must then neither truncate the
+        # WAL (which would discard frames added by post-close writes) nor
+        # overwrite the close record.  Check this under the report lock before
+        # touching either.
+        if report.finish_release_superseded():
+            return self._superseded_result(token, report, None)
         if simulate_failure:
-            if report.status == "closed":
-                raise ReportClosed("报表在解除过程中被关闭，快照已释放")
             reason = "模拟故障：关闭读事务时连接中断，回滚未完成"
             report.finish_release_failure(reason)
             result = {
@@ -488,7 +544,17 @@ class ReportRegistry:
             }
         else:
             released = report.finish_release_success()
+            if not released and report.finish_release_superseded():
+                # A close raced the tiny window between the sleep and the
+                # release commit: skip the checkpoint entirely.
+                return self._superseded_result(token, report, None)
             checkpoint = self.store.try_checkpoint(trigger=f"release:{token}")
+            # A close can also overlap the checkpoint call itself (its
+            # ``close()`` only needs the report lock while truncation holds the
+            # store write lock).  Even when this release did truncate, the late
+            # result must not overwrite the report's close record.
+            if report.finish_release_superseded():
+                return self._superseded_result(token, report, checkpoint)
             result = {
                 "ok": released,
                 "released": released,

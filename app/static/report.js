@@ -55,7 +55,10 @@
       "第 " + state.page.page + " / " + state.page.page_count + " 页";
 
     const statusText = $("#status-text");
-    if (s.release_in_flight) {
+    if (s.status === "closed") {
+      statusText.textContent =
+        "报表已关闭，快照已丢弃。延迟中的旧解除请求到点后会跳过截断，不会覆盖关闭记录。";
+    } else if (s.release_in_flight) {
       statusText.textContent = "解除正在进行…";
     } else if (pinned) {
       statusText.textContent =
@@ -67,14 +70,15 @@
       statusText.textContent = "报表已关闭，快照已丢弃。";
     }
 
+    const isClosed = s.status === "closed";
     $("#btn-release").disabled = !pinned || s.release_in_flight || state.busy;
-    $("#btn-close-report").disabled = s.status === "closed" || state.busy;
+    $("#btn-close-report").disabled = isClosed || state.busy;
 
     $("#pager-info").textContent =
       "共 " + state.page.total + " 行 · 本页 " + (state.page.rows || []).length + " 行" +
       (state.page.has_more ? " · 还有下一页" : " · 已到最后一页");
-    $("#btn-prev").disabled = state.busy || !state.page.has_prev;
-    $("#btn-next").disabled = state.busy || !state.page.has_more;
+    $("#btn-prev").disabled = state.busy || isClosed || !state.page.has_prev;
+    $("#btn-next").disabled = state.busy || isClosed || !state.page.has_more;
   }
 
   function renderEvents() {
@@ -128,7 +132,7 @@
         showWal(data);
         toast("已从快照读取第 " + data.page.page + " 页", "info");
       } catch (err) {
-        toast("翻页失败：" + err.message, "err");
+        toast(err.status === 410 ? "报表已关闭，快照已释放，无法继续翻页" : "翻页失败：" + err.message, "err");
       }
     });
   });
@@ -142,7 +146,7 @@
         applyPayload(data);
         showWal(data);
       } catch (err) {
-        toast("翻页失败：" + err.message, "err");
+        toast(err.status === 410 ? "报表已关闭，快照已释放，无法继续翻页" : "翻页失败：" + err.message, "err");
       }
     });
   });
@@ -165,7 +169,19 @@
           body: { simulate_failure: simulate, delay_ms: delay },
         });
         const cp = data.checkpoint;
-        if (data.ok && data.released === false) {
+        if (data.superseded_by_close || (data.report && data.report.status === "closed")) {
+          // The release was still sleeping when another tab closed the report.
+          // No truncate ran and the close record is preserved; surface that.
+          resultBox.classList.add("failure");
+          resultBox.innerHTML =
+            "<strong>报表已关闭</strong>：本解除请求延迟结束时报表已在其他标签页关闭，" +
+            "已跳过 WAL 截断并保留关闭记录。";
+          if (data.report) state.summary = data.report;
+          renderStatus();
+          renderEvents();
+          showWal(data);
+          toast("报表已关闭，旧解除请求未截断 WAL", "err");
+        } else if (data.ok && data.released === false) {
           resultBox.classList.add("failure");
           resultBox.innerHTML =
             "<strong>解除未完成</strong>：" + escapeHtml(data.reason || "报表已被关闭");
@@ -188,9 +204,16 @@
         renderEvents();
         showWal(data);
       } catch (err) {
-        resultBox.classList.add("failure");
-        resultBox.textContent = "解除请求失败：" + err.message;
-        toast("解除请求失败：" + err.message, "err");
+        if (err.status === 410) {
+          resultBox.classList.add("failure");
+          resultBox.innerHTML =
+            "<strong>报表已关闭</strong>：解除请求到达时报表已关闭，未执行截断，关闭记录保持不变。";
+          toast("报表已关闭", "err");
+        } else {
+          resultBox.classList.add("failure");
+          resultBox.textContent = "解除请求失败：" + err.message;
+          toast("解除请求失败：" + err.message, "err");
+        }
       }
     });
   });
